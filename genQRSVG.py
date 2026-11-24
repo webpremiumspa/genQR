@@ -112,6 +112,14 @@ CONDENSE_X_MAP = {
 NUDGE_Y_MM: dict[str, float] = {}
 NUDGE_X_MM: dict[str, float] = {}
 
+# Mes de "Proximas mantenciones": el template trae los 12 meses ya en contornos
+# (<path id="MES_01"> ... <path id="MES_12">) y se deja solo el de FECHA.
+# Prefijos de 3 letras para cuando FECHA trae el mes escrito ("DIC-2027").
+MONTH_PREFIXES = {
+    "ENE": 1, "FEB": 2, "MAR": 3, "ABR": 4, "MAY": 5, "JUN": 6, "JUL": 7,
+    "AGO": 8, "SEP": 9, "SET": 9, "OCT": 10, "NOV": 11, "DIC": 12,
+}
+
 
 def gen_qr_number(n: int = 30) -> str:
     digits = "0123456789"
@@ -417,6 +425,39 @@ def prepare_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, str]], int]
     return data_rows[:MAX_CARDS], max(0, len(data_rows) - MAX_CARDS)
 
 
+def month_from_fecha(value: Any) -> int | None:
+    """
+    Mes (1-12) de la fecha de proxima mantencion, o None si no se reconoce.
+    Acepta MM-AAAA y MM/AAAA (lo que manda AppSheet), DD-MM-AAAA, AAAA-MM(-DD)
+    y el mes escrito ("Diciembre 2027", "DIC-2027").
+    """
+    text = "" if value is None else str(value).strip().upper()
+    numbers = re.findall(r"\d+", text)
+
+    month: int | None = None
+    if len(numbers) >= 3:
+        month = int(numbers[1])
+    elif len(numbers) == 2:
+        month = int(numbers[1] if len(numbers[0]) == 4 else numbers[0])
+    else:
+        for word in re.findall(r"[A-Z]{3,}", text):
+            if word[:3] in MONTH_PREFIXES:
+                month = MONTH_PREFIXES[word[:3]]
+                break
+
+    return month if month is not None and 1 <= month <= 12 else None
+
+
+def select_month_art(svg_fragment: str, month: int | None) -> str:
+    """Deja solo el contorno MES_NN del mes pedido. Sin mes valido no queda ninguno."""
+    keep = f"MES_{month:02d}" if month else ""
+
+    def choose(match: re.Match[str]) -> str:
+        return match.group(0) if match.group(1) == keep else ""
+
+    return re.sub(r'<path\s+id="(MES_\d\d)"[^>]*/>\s*', choose, svg_fragment)
+
+
 def strip_all_ids(svg_fragment: str) -> str:
     return re.sub(r'\s+id="[^"]*"', "", svg_fragment)
 
@@ -432,6 +473,7 @@ def render_card(
     svg = replace_text_id_with_path(svg, "TXT_FECHA", row.get("FECHA", ""))
     svg = replace_text_id_with_path(svg, "TXT_TIPOSISTEMA", row.get("TIPO_SISTEMA", ""))
     svg = replace_text_id_with_path(svg, "TXT_NUMERO", row.get("NUMERO", ""))
+    svg = select_month_art(svg, month_from_fecha(row.get("FECHA", "")))
 
     num_qr = row.get("NUM_QR") or gen_qr_number(30)
     url_qr = (base_qr_url or BASE_QR_URL) + num_qr
