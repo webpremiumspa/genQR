@@ -5,7 +5,8 @@ SVG card sheet generator for Power Automate + Azure Container Apps.
 
 This module is intentionally API-oriented: it does not read a local CSV and it
 does not write output files. The caller provides rows and an SVG template, and
-receives the generated SVG plus the QR numbers used on each card.
+receives the generated SVGs (sheets plus one per card) and the QR numbers
+used on each card.
 """
 
 from __future__ import annotations
@@ -40,13 +41,16 @@ BASE_QR_URL = os.getenv(
     "https://www.anticaidas.cl/consultaRegistroQR.php?LlaveQR=",
 )
 
-# Sheet and card measures in millimeters.
-CARD_MM = 80.0
-COLS, ROWS = 5, 5
-MAX_CARDS = COLS * ROWS
-SHEET_W_MM, SHEET_H_MM = CARD_MM * COLS, CARD_MM * ROWS
+# Medidas en milimetros. El template mide CARD_W x CARD_H: la tarjeta de corte
+# (230 x 40 mm) mas 2 mm de margen por lado, para que las lineas de corte de
+# tarjetas vecinas no se toquen en la hoja.
+CARD_W_MM, CARD_H_MM = 234.0, 44.0
+COLS, ROWS = 1, 9  # 9 x 44 = 396 mm: lo que cabe en la mesa de 400 mm
+CARDS_PER_SHEET = COLS * ROWS
+SHEET_W_MM, SHEET_H_MM = CARD_W_MM * COLS, CARD_H_MM * ROWS
+MAX_CARDS = 100  # registros por llamada; se reparten en varias hojas
 
-DEFAULT_SHEET_FILENAME = "tarjetas_anticaidas_5x5_vector.svg"
+DEFAULT_SHEET_PREFIX = "tarjetas_anticaidas"
 
 REQUIRED_COLUMNS = ("CLIENTE", "CODPRY", "FECHA", "TIPO_SISTEMA")
 COLUMN_ALIASES = {
@@ -75,41 +79,37 @@ FONT_FILES = [
 FONT_FAMILY: str | None = None
 FONT_LOADED = False
 
-SVG_DPI = 96.0
-PX_TO_MM = 96 / SVG_DPI
+# Los contornos se piden a Qt con este cuerpo (px) y luego se escalan a mm,
+# para no depender del redondeo a pixeles enteros en textos de 2-3 mm.
+GLYPH_EM = 1000
 
-FONT_PX = {
-    "TXT_CLIENTE": 17.0,
-    "TXT_CODPRY": 17.0,
-    "TXT_FECHA": 13.0,
-    "TXT_TIPOSISTEMA": 17.0,
-    "NUM_QR": 10.0,
-    "TXT_NUMERO": 17.0,
+# Cuerpo de fuente (mm) si el <text> del template no trae font-size.
+FONT_MM = {
+    "TXT_CLIENTE": 2.74,
+    "TXT_CODPRY": 2.74,
+    "TXT_FECHA": 2.74,
+    "TXT_TIPOSISTEMA": 2.74,
+    "NUM_QR": 2.13,
+    "TXT_NUMERO": 3.53,
 }
 
 FORCE_UPPERCASE = True
 TEXT_OUTLINE_ONLY = True
-TEXT_STROKE_MM = 0.18
-TEXT_SIZE_SCALE = 1.20
-BASELINE_NUDGE_MM = 0.5
+TEXT_STROKE_MM = 0.1
 
+# Factor de ancho por campo. Si el <text> trae data-max-width y el texto no
+# cabe, se angosta mas hasta que quepa (asi un cliente largo no pisa el QR).
 CONDENSE_X_MAP = {
-    "TXT_CLIENTE": 0.5,
-    "TXT_CODPRY": 0.5,
-    "TXT_FECHA": 0.5,
-    "TXT_TIPOSISTEMA": 0.5,
+    "TXT_CLIENTE": 1.0,
+    "TXT_CODPRY": 1.0,
+    "TXT_FECHA": 1.0,
+    "TXT_TIPOSISTEMA": 1.0,
     "NUM_QR": 0.8,
-    "TXT_NUMERO": 0.5,
+    "TXT_NUMERO": 0.7,
 }
 
-NUDGE_Y_MM = {
-    "TXT_CLIENTE": -1.0,
-    "TXT_CODPRY": -1.5,
-    "TXT_FECHA": -1.0,
-    "TXT_TIPOSISTEMA": -1.5,
-    "NUM_QR": 0.60,
-    "TXT_NUMERO": -1.0,
-}
+# Ajuste fino opcional (mm) sobre la posicion del template.
+NUDGE_Y_MM: dict[str, float] = {}
 NUDGE_X_MM: dict[str, float] = {}
 
 
@@ -143,43 +143,56 @@ def _load_embedded_fonts() -> None:
     FONT_LOADED = True
 
 
-def _qt_path_to_svg_d(path: QPainterPath) -> str:
+def _num(value: float) -> str:
+    text = f"{value:.3f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def _qt_path_to_svg_d(
+    path: QPainterPath, sx: float, sy: float, dx: float, dy: float
+) -> str:
+    """Contorno de Qt a `d` de SVG, ya escalado y trasladado a mm del template."""
+
+    def point(el) -> str:
+        return f"{_num(dx + el.x * sx)},{_num(dy + el.y * sy)}"
+
     cmds: list[str] = []
     i, n = 0, path.elementCount()
     while i < n:
         el = path.elementAt(i)
-        et = path.elementAt(i).type
+        et = el.type
         if et == QPainterPath.ElementType.MoveToElement:
-            cmds.append(f"M{el.x} {el.y}")
+            cmds.append(f"M{point(el)}")
         elif et == QPainterPath.ElementType.LineToElement:
-            cmds.append(f"L{el.x} {el.y}")
+            cmds.append(f"L{point(el)}")
         elif et == QPainterPath.ElementType.CurveToElement and i + 2 < n:
-            c1 = el
             c2 = path.elementAt(i + 1)
             p = path.elementAt(i + 2)
-            cmds.append(f"C{c1.x} {c1.y} {c2.x} {c2.y} {p.x} {p.y}")
+            cmds.append(f"C{point(el)} {point(c2)} {point(p)}")
             i += 2
         i += 1
-    return " ".join(cmds)
+    return "".join(cmds)
 
 
-def _parse_font_size_px(open_tag: str, default_px: float) -> float:
+def _parse_font_size_mm(open_tag: str, default_mm: float) -> float:
+    """font-size del <text>. Sin unidad (o px) son unidades del template: mm."""
     match = re.search(r'font-size="([\d.]+)\s*(px|mm|pt)?"', open_tag)
     if not match:
         match = re.search(r"font-size\s*:\s*([\d.]+)\s*(px|mm|pt)?", open_tag)
     if not match:
-        return default_px
+        return default_mm
 
     value = float(match.group(1))
-    unit = (match.group(2) or "px").lower()
-    if unit == "mm":
-        return value / PX_TO_MM
-    if unit == "pt":
-        return value * (96.0 / 72.0)
+    if (match.group(2) or "").lower() == "pt":
+        return value * 25.4 / 72.0
     return value
 
 
 def _qt_text_path_group(open_tag: str, text: Any, text_id: str) -> str:
+    """
+    Texto a contornos. Del <text> se usan x / y (linea base, en mm),
+    text-anchor, font-size, transform y data-max-width (ancho maximo en mm).
+    """
     ax = re.search(r'\sx="([\d.\-]+)"', open_tag)
     ay = re.search(r'\sy="([\d.\-]+)"', open_tag)
     x_mm = float(ax.group(1)) if ax else 0.0
@@ -191,57 +204,49 @@ def _qt_text_path_group(open_tag: str, text: Any, text_id: str) -> str:
     mtr = re.search(r'transform="([^"]+)"', open_tag)
     transform_outer = mtr.group(1) if mtr else None
 
+    mmax = re.search(r'data-max-width="([\d.]+)"', open_tag)
+    max_width_mm = float(mmax.group(1)) if mmax else 0.0
+
     ensure_qt_app()
     _load_embedded_fonts()
 
     text_value = "" if text is None else str(text)
     text_to_draw = text_value.upper() if FORCE_UPPERCASE else text_value
 
-    px_size = _parse_font_size_px(open_tag, FONT_PX.get(text_id, 14.0))
-    px_size *= TEXT_SIZE_SCALE
+    size_mm = _parse_font_size_mm(open_tag, FONT_MM.get(text_id, 2.74))
+    scale = size_mm / GLYPH_EM
 
     font = QFont(FONT_FAMILY)
-    font.setPixelSize(int(round(px_size)))
-    metrics = QFontMetricsF(font)
-    advance_px = metrics.horizontalAdvance(text_to_draw)
+    font.setPixelSize(GLYPH_EM)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    advance_mm = QFontMetricsF(font).horizontalAdvance(text_to_draw) * scale
 
     cond = CONDENSE_X_MAP.get(text_id, 1.0)
     if cond <= 0:
         cond = 1.0
+    if max_width_mm > 0 and advance_mm * cond > max_width_mm:
+        cond = max_width_mm / advance_mm
 
+    width_mm = advance_mm * cond
     if anchor == "middle":
-        x_shift_px = -(advance_px * cond) / 2.0
+        x_mm -= width_mm / 2.0
     elif anchor == "end":
-        x_shift_px = -(advance_px * cond)
-    else:
-        x_shift_px = 0.0
+        x_mm -= width_mm
 
-    try:
-        cap_h = metrics.capHeight()
-    except Exception:
-        cap_h = metrics.ascent() * 0.7
-
-    auto_nudge_mm = (metrics.ascent() - cap_h) * PX_TO_MM
-    y_mm += auto_nudge_mm + NUDGE_Y_MM.get(text_id, BASELINE_NUDGE_MM)
     x_mm += NUDGE_X_MM.get(text_id, 0.0)
+    y_mm += NUDGE_Y_MM.get(text_id, 0.0)
 
     path = QPainterPath()
-    path.addText(QPointF(x_shift_px, 0.0), font, text_to_draw)
-    d = _qt_path_to_svg_d(path)
-
-    sx = PX_TO_MM * cond
-    sy = PX_TO_MM
+    path.addText(QPointF(0.0, 0.0), font, text_to_draw)
+    # Coordenadas finales en mm, sin scale(): asi el grosor del trazo no se deforma.
+    d = _qt_path_to_svg_d(path, scale * cond, scale, x_mm, y_mm)
 
     if TEXT_OUTLINE_ONLY:
         style = f'fill="none" stroke="{TEXT_COLOR}" stroke-width="{TEXT_STROKE_MM}"'
     else:
         style = f'fill="{TEXT_COLOR}" stroke="none"'
 
-    inner = (
-        f'<g transform="translate({x_mm},{y_mm}) scale({sx},{sy})">'
-        f'<path d="{d}" {style}/>'
-        f"</g>"
-    )
+    inner = f'<path d="{d}" {style}/>'
     if transform_outer:
         return f'<g transform="{transform_outer}">{inner}</g>'
     return inner
@@ -276,8 +281,8 @@ def clean_inkscape_blocks(svg: str) -> str:
 def _root_level_groups(fragment: str) -> list[str]:
     """
     Devuelve los <g> de primer nivel del fragmento, respetando anidamiento.
-    Se usa para no perder grupos hermanos de layer-MC0 (por ejemplo el logo
-    de template-siesa, que vive fuera de la capa principal).
+    Se conservan todos, no solo el primero, para no perder grupos hermanos
+    de la capa principal.
     """
     groups: list[str] = []
     depth = 0
@@ -306,7 +311,7 @@ def extract_inner_from_template(template_svg: str) -> str:
     body = re.sub(r"^.*?<svg[^>]*>\s*", "", template_svg, flags=re.DOTALL)
     body = re.sub(r"\s*</svg>\s*$", "", body, flags=re.DOTALL)
 
-    # layer-MC0 mas cualquier grupo hermano posterior (logo, sellos, etc.).
+    # Todos los grupos de primer nivel (capa principal y hermanos).
     groups = _root_level_groups(body)
     inner = "".join(groups) if groups else body
     return clean_inkscape_blocks(inner)
@@ -400,7 +405,8 @@ def is_blank_data_row(row: dict[str, str]) -> bool:
     return not any(str(row.get(col, "")).strip() for col in REQUIRED_COLUMNS)
 
 
-def prepare_sheet_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, str]], int, int]:
+def prepare_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, str]], int]:
+    """Filas con datos (maximo MAX_CARDS) y cuantas quedaron fuera por el tope."""
     normalized = normalize_rows(rows)
     validate_required_columns(normalized)
 
@@ -408,10 +414,7 @@ def prepare_sheet_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, str]]
     if not data_rows:
         raise ValueError("No hay filas con datos para generar tarjetas.")
 
-    used_rows = data_rows[:MAX_CARDS]
-    ignored_rows = max(0, len(data_rows) - MAX_CARDS)
-    sheet_rows = used_rows + [{} for _ in range(MAX_CARDS - len(used_rows))]
-    return sheet_rows, len(used_rows), ignored_rows
+    return data_rows[:MAX_CARDS], max(0, len(data_rows) - MAX_CARDS)
 
 
 def strip_all_ids(svg_fragment: str) -> str:
@@ -421,12 +424,8 @@ def strip_all_ids(svg_fragment: str) -> str:
 def render_card(
     inner_template: str,
     row: dict[str, str],
-    blank: bool = False,
     base_qr_url: str | None = None,
-) -> tuple[str, dict[str, str] | None]:
-    if blank or not row:
-        return "", None
-
+) -> tuple[str, dict[str, str]]:
     svg = inner_template
     svg = replace_text_id_with_path(svg, "TXT_CLIENTE", row.get("CLIENTE", ""))
     svg = replace_text_id_with_path(svg, "TXT_CODPRY", row.get("CODPRY", ""))
@@ -450,39 +449,32 @@ def render_card(
     return svg, qr_entry
 
 
-def build_sheet_svg(
-    inner_template: str,
-    rows_or_blanks: list[dict[str, str]],
-    base_qr_url: str | None = None,
-) -> tuple[str, list[dict[str, str]]]:
-    parts = [
+def _svg_document(width_mm: float, height_mm: float, body: list[str]) -> str:
+    return "\n".join([
         '<?xml version="1.0" encoding="UTF-8"?>',
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" '
-            f'width="{SHEET_W_MM}mm" height="{SHEET_H_MM}mm" '
-            f'viewBox="0 0 {SHEET_W_MM} {SHEET_H_MM}">'
+            f'width="{width_mm}mm" height="{height_mm}mm" '
+            f'viewBox="0 0 {width_mm} {height_mm}">'
         ),
-    ]
-    qr_numbers: list[dict[str, str]] = []
+        *body,
+        "</svg>",
+    ])
 
-    for i in range(MAX_CARDS):
-        r = i // COLS
-        c = i % COLS
-        x = c * CARD_MM
-        y = r * CARD_MM
-        row = rows_or_blanks[i]
 
-        content, qr_entry = render_card(
-            inner_template, row, blank=not row, base_qr_url=base_qr_url
-        )
-        if content:
-            parts.append(f'<g transform="translate({x},{y})">{content}</g>')
-        if qr_entry:
-            qr_entry["index"] = str(i + 1)
-            qr_numbers.append(qr_entry)
+def build_sheet_svg(card_contents: list[str]) -> str:
+    """Una hoja con hasta CARDS_PER_SHEET tarjetas ya renderizadas."""
+    body: list[str] = []
+    for i, content in enumerate(card_contents[:CARDS_PER_SHEET]):
+        x = (i % COLS) * CARD_W_MM
+        y = (i // COLS) * CARD_H_MM
+        body.append(f'<g transform="translate({x},{y})">{content}</g>')
+    return _svg_document(SHEET_W_MM, SHEET_H_MM, body)
 
-    parts.append("</svg>")
-    return "\n".join(parts), qr_numbers
+
+def build_card_svg(card_content: str) -> str:
+    return _svg_document(CARD_W_MM, CARD_H_MM, [card_content])
+
 
 def _safe_filename_part(value: Any, fallback: str = "SIN_DATO") -> str:
     text = "" if value is None else str(value).strip()
@@ -493,148 +485,154 @@ def _safe_filename_part(value: Any, fallback: str = "SIN_DATO") -> str:
     return text or fallback
 
 
-def assign_qr_numbers_once(rows_or_blanks: list[dict[str, str]]) -> None:
+def assign_qr_numbers_once(rows: list[dict[str, str]]) -> None:
     """
-    Asigna NUM_QR una sola vez por registro real.
-    Asi la hoja 5x5 y la tarjeta individual usan el mismo QR.
+    Asigna NUM_QR una sola vez por registro.
+    Asi la hoja y la tarjeta individual usan el mismo QR.
     """
-    for row in rows_or_blanks:
-        if not row:
-            continue
+    for row in rows:
         if not row.get("NUM_QR"):
             row["NUM_QR"] = gen_qr_number(30)
 
 
-def build_individual_card_svgs(
-    inner_template: str,
-    rows_or_blanks: list[dict[str, str]],
-    base_qr_url: str | None = None,
-) -> list[dict[str, Any]]:
-    files: list[dict[str, Any]] = []
+def _render_rows(
+    rows: list[dict[str, Any]],
+    template_svg: str,
+    base_qr_url: str | None,
+) -> tuple[list[dict[str, str]], int, list[str], list[dict[str, str]]]:
+    """
+    Devuelve (filas usadas, filas ignoradas, contenido de cada tarjeta, qr_numbers).
+    Cada tarjeta se renderiza una sola vez; la hoja y el SVG individual
+    reutilizan ese mismo contenido.
+    """
+    if not isinstance(template_svg, str) or not template_svg.strip():
+        raise ValueError("El campo 'template_svg' es obligatorio.")
 
-    for i, row in enumerate(rows_or_blanks, start=1):
-        if not row:
-            continue
+    used_rows, ignored_rows = prepare_rows(rows)
 
-        content, qr_entry = render_card(
-            inner_template, row, blank=False, base_qr_url=base_qr_url
-        )
+    # Punto clave: QR asignado una sola vez antes de generar cualquier SVG.
+    assign_qr_numbers_once(used_rows)
 
-        if not content or not qr_entry:
-            continue
+    inner_template = extract_inner_from_template(template_svg)
 
-        codpry = _safe_filename_part(row.get("CODPRY", ""), f"REGISTRO_{i:03d}")
-        cliente = _safe_filename_part(row.get("CLIENTE", ""), "CLIENTE")
-        num_qr = _safe_filename_part(qr_entry.get("NUM_QR", ""), "QR")
+    contents: list[str] = []
+    qr_numbers: list[dict[str, str]] = []
+    for i, row in enumerate(used_rows, start=1):
+        content, qr_entry = render_card(inner_template, row, base_qr_url=base_qr_url)
+        qr_entry["index"] = str(i)
+        contents.append(content)
+        qr_numbers.append(qr_entry)
 
-        svg = "\n".join([
-            '<?xml version="1.0" encoding="UTF-8"?>',
-            (
-                f'<svg xmlns="http://www.w3.org/2000/svg" '
-                f'width="{CARD_MM}mm" height="{CARD_MM}mm" '
-                f'viewBox="0 0 {CARD_MM} {CARD_MM}">'
-            ),
-            content,
-            "</svg>",
-        ])
+    return used_rows, ignored_rows, contents, qr_numbers
 
-        files.append({
-            "type": "card",
-            "index": i,
-            "filename": f"tarjeta_{i:03d}_{codpry}_{num_qr}.svg",
-            "width_mm": CARD_MM,
-            "height_mm": CARD_MM,
-        
-            # Identificadores recibidos desde AppSheet / Power Automate
-            "ID_GEN_QR": row.get("ID_GEN_QR", ""),
-            "IDITEM": row.get("IDITEM", ""),
-        
-            # Datos visibles de la tarjeta
-            "CLIENTE": row.get("CLIENTE", ""),
-            "CODPRY": row.get("CODPRY", ""),
-            "FECHA": row.get("FECHA", ""),
-            "TIPO_SISTEMA": row.get("TIPO_SISTEMA", ""),
-            "NUMERO": row.get("NUMERO", ""),
-        
-            # Datos QR generados
-            "NUM_QR": qr_entry.get("NUM_QR", ""),
-            "URL_QR": qr_entry.get("URL_QR", ""),
-        
-            "svg": svg,
+
+def _build_sheet_files(contents: list[str], sheet_prefix: str) -> list[dict[str, Any]]:
+    sheets: list[dict[str, Any]] = []
+    for start in range(0, len(contents), CARDS_PER_SHEET):
+        chunk = contents[start : start + CARDS_PER_SHEET]
+        number = len(sheets) + 1
+        sheets.append({
+            "type": "sheet",
+            "index": number,
+            "filename": f"{sheet_prefix}_hoja_{number:02d}.svg",
+            "width_mm": SHEET_W_MM,
+            "height_mm": SHEET_H_MM,
+            "cards": len(chunk),
+            "first_card": start + 1,
+            "last_card": start + len(chunk),
+            "svg": build_sheet_svg(chunk),
         })
-
-    return files
+    return sheets
 
 
 def generate_svg_bundle_from_rows(
     rows: list[dict[str, Any]],
     template_svg: str,
     base_qr_url: str | None = None,
-    sheet_filename: str | None = None,
+    sheet_prefix: str | None = None,
 ) -> dict[str, Any]:
     """
     Genera:
-    - 1 SVG completo 5x5 de 400x400 mm.
-    - 1 SVG individual de 80x80 mm por cada registro.
+    - 1 hoja SVG de 234x396 mm por cada 9 registros (hasta MAX_CARDS registros).
+    - 1 SVG individual de 234x44 mm por cada registro.
     Los NUM_QR se asignan una sola vez y se reutilizan en ambos formatos.
     """
-    if not isinstance(template_svg, str) or not template_svg.strip():
-        raise ValueError("El campo 'template_svg' es obligatorio.")
-
-    sheet_rows, used_rows, ignored_rows = prepare_sheet_rows(rows)
-
-    # Punto clave: QR asignado una sola vez antes de generar cualquier SVG.
-    assign_qr_numbers_once(sheet_rows)
-
-    inner_template = extract_inner_from_template(template_svg)
-
-    sheet_svg, qr_numbers = build_sheet_svg(
-        inner_template, sheet_rows, base_qr_url=base_qr_url
-    )
-    individual_files = build_individual_card_svgs(
-        inner_template, sheet_rows, base_qr_url=base_qr_url
+    used_rows, ignored_rows, contents, qr_numbers = _render_rows(
+        rows, template_svg, base_qr_url
     )
 
-    sheet_file = {
-        "type": "sheet",
-        "filename": sheet_filename or DEFAULT_SHEET_FILENAME,
-        "width_mm": SHEET_W_MM,
-        "height_mm": SHEET_H_MM,
-        "svg": sheet_svg,
-    }
+    sheets = _build_sheet_files(contents, sheet_prefix or DEFAULT_SHEET_PREFIX)
 
-    files = [sheet_file] + individual_files
+    cards: list[dict[str, Any]] = []
+    for i, (row, content, qr_entry) in enumerate(
+        zip(used_rows, contents, qr_numbers), start=1
+    ):
+        codpry = _safe_filename_part(row.get("CODPRY", ""), f"REGISTRO_{i:03d}")
+        num_qr = _safe_filename_part(qr_entry["NUM_QR"], "QR")
+
+        cards.append({
+            "type": "card",
+            "index": i,
+            "sheet": (i - 1) // CARDS_PER_SHEET + 1,
+            "filename": f"tarjeta_{i:03d}_{codpry}_{num_qr}.svg",
+            "width_mm": CARD_W_MM,
+            "height_mm": CARD_H_MM,
+
+            # Identificadores recibidos desde AppSheet / Power Automate
+            "ID_GEN_QR": row.get("ID_GEN_QR", ""),
+            "IDITEM": row.get("IDITEM", ""),
+
+            # Datos visibles de la tarjeta
+            "CLIENTE": row.get("CLIENTE", ""),
+            "CODPRY": row.get("CODPRY", ""),
+            "FECHA": row.get("FECHA", ""),
+            "TIPO_SISTEMA": row.get("TIPO_SISTEMA", ""),
+            "NUMERO": row.get("NUMERO", ""),
+
+            # Datos QR generados
+            "NUM_QR": qr_entry["NUM_QR"],
+            "URL_QR": qr_entry["URL_QR"],
+
+            "svg": build_card_svg(content),
+        })
+
+    files = sheets + cards
 
     return {
         "mode": "sheet_and_individual",
-        "filename": sheet_file["filename"],
-        "svg": sheet_svg,
+        # `filename` y `svg` de primer nivel corresponden a la hoja 1.
+        "filename": sheets[0]["filename"],
+        "svg": sheets[0]["svg"],
         "qr_numbers": qr_numbers,
         "files": files,
-        "used_rows": used_rows,
+        "used_rows": len(used_rows),
         "ignored_rows": ignored_rows,
         "max_cards": MAX_CARDS,
+        "cards_per_sheet": CARDS_PER_SHEET,
+        "sheet_count": len(sheets),
         "file_count": len(files),
     }
+
 
 def generate_svg_from_rows(
     rows: list[dict[str, Any]],
     template_svg: str,
     base_qr_url: str | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(template_svg, str) or not template_svg.strip():
-        raise ValueError("El campo 'template_svg' es obligatorio.")
-
-    sheet_rows, used_rows, ignored_rows = prepare_sheet_rows(rows)
-    inner_template = extract_inner_from_template(template_svg)
-    svg, qr_numbers = build_sheet_svg(
-        inner_template, sheet_rows, base_qr_url=base_qr_url
+    """Variante solo hojas: `sheets` trae todas y `svg` la primera."""
+    used_rows, ignored_rows, contents, qr_numbers = _render_rows(
+        rows, template_svg, base_qr_url
     )
+    sheets = [
+        build_sheet_svg(contents[start : start + CARDS_PER_SHEET])
+        for start in range(0, len(contents), CARDS_PER_SHEET)
+    ]
 
     return {
-        "svg": svg,
+        "svg": sheets[0],
+        "sheets": sheets,
         "qr_numbers": qr_numbers,
-        "used_rows": used_rows,
+        "used_rows": len(used_rows),
         "ignored_rows": ignored_rows,
         "max_cards": MAX_CARDS,
     }
@@ -642,6 +640,7 @@ def generate_svg_from_rows(
 
 __all__ = [
     "MAX_CARDS",
+    "CARDS_PER_SHEET",
     "REQUIRED_COLUMNS",
     "generate_svg_from_rows",
     "generate_svg_bundle_from_rows",

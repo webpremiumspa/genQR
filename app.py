@@ -103,19 +103,19 @@ def index():
             }), 500
 
         template_svg = svg_path.read_text(encoding="utf-8")
-        sheet_filename = f"tarjetas_{template_key}_5x5_vector.svg"
 
+        # Las hojas salen como tarjetas_<template>_hoja_01.svg, _hoja_02.svg, ...
+        # `filename` y `svg` de primer nivel corresponden a la hoja 1.
         result = generate_svg_bundle_from_rows(
             rows,
             template_svg,
             base_qr_url=TEMPLATES[template_key]["base_qr_url"],
-            sheet_filename=sheet_filename,
+            sheet_prefix=f"tarjetas_{template_key}",
         )
 
         return jsonify({
             "ok": True,
             "template": template_key,
-            "filename": sheet_filename,
             **result,
         })
 
