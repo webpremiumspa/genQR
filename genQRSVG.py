@@ -114,6 +114,7 @@ NUDGE_X_MM: dict[str, float] = {}
 
 # Mes de "Proximas mantenciones": el template trae los 12 meses ya en contornos
 # (<path id="MES_01"> ... <path id="MES_12">) y se deja solo el de FECHA.
+# Los 10 anios parten en el de FECHA y se arman con los digitos del template.
 # Prefijos de 3 letras para cuando FECHA trae el mes escrito ("DIC-2027").
 MONTH_PREFIXES = {
     "ENE": 1, "FEB": 2, "MAR": 3, "ABR": 4, "MAY": 5, "JUN": 6, "JUL": 7,
@@ -458,6 +459,75 @@ def select_month_art(svg_fragment: str, month: int | None) -> str:
     return re.sub(r'<path\s+id="(MES_\d\d)"[^>]*/>\s*', choose, svg_fragment)
 
 
+def year_from_fecha(value: Any) -> int | None:
+    """
+    Anio de la fecha de proxima mantencion, o None si no se reconoce.
+    Toma el primer numero de 4 digitos; si no hay, un anio de 2 digitos al
+    final ("12-27" es 2027).
+    """
+    numbers = re.findall(r"\d+", "" if value is None else str(value))
+    for number in numbers:
+        if len(number) == 4:
+            return int(number)
+    if len(numbers) >= 2 and len(numbers[-1]) == 2:
+        return 2000 + int(numbers[-1])
+    return None
+
+
+def _shift_path_d(d: str, dx: float, dy: float) -> str:
+    """
+    Traslada un `d` cuyos subpaths parten con M absoluto y siguen en
+    relativo (l, c, z), que es como vienen los digitos del template.
+    """
+    def move(match: re.Match[str]) -> str:
+        x, y = float(match.group(1)), float(match.group(2))
+        return f"M{_num(x + dx)},{_num(y + dy)}"
+
+    return re.sub(r"M(-?[\d.]+),(-?[\d.]+)", move, d)
+
+
+def replace_year_placeholders(svg_fragment: str, first_year: int | None) -> str:
+    """
+    Lista de anios de "Proximas mantenciones". El template trae los digitos
+    0-9 en contornos (<g id="digitos-anio" data-advance="...">, con el origen
+    de cada digito en 0,0) y un <text id="TXT_ANIO_NN" x y> por casilla.
+    La casilla NN lleva first_year + NN - 1, armado con esos digitos.
+    Sin anio valido las casillas quedan vacias.
+    """
+    block = re.search(
+        r'<g\s+id="digitos-anio"[^>]*>.*?</g>\s*', svg_fragment, flags=re.DOTALL
+    )
+    digits: dict[str, str] = {}
+    advance = 0.0
+    if block:
+        digits = dict(re.findall(r'<path\s+id="DIG_(\d)"\s+d="([^"]*)"', block.group(0)))
+        adv = re.search(r'data-advance="([\d.]+)"', block.group(0))
+        advance = float(adv.group(1)) if adv else 0.0
+        svg_fragment = svg_fragment[: block.start()] + svg_fragment[block.end() :]
+
+    def build(match: re.Match[str]) -> str:
+        if first_year is None or len(digits) < 10 or advance <= 0:
+            return ""
+        open_tag = match.group(1)
+        ax = re.search(r'\sx="([\d.\-]+)"', open_tag)
+        ay = re.search(r'\sy="([\d.\-]+)"', open_tag)
+        x_mm = float(ax.group(1)) if ax else 0.0
+        y_mm = float(ay.group(1)) if ay else 0.0
+        year = str(first_year + int(match.group(2)) - 1)
+        d = "".join(
+            _shift_path_d(digits[char], x_mm + i * advance, y_mm)
+            for i, char in enumerate(year)
+        )
+        return f'<path d="{d}"/>'
+
+    return re.sub(
+        r'(<text[^>]*\sid="TXT_ANIO_(\d\d)"[^>]*>).*?</text>\s*',
+        build,
+        svg_fragment,
+        flags=re.DOTALL,
+    )
+
+
 def strip_all_ids(svg_fragment: str) -> str:
     return re.sub(r'\s+id="[^"]*"', "", svg_fragment)
 
@@ -474,6 +544,7 @@ def render_card(
     svg = replace_text_id_with_path(svg, "TXT_TIPOSISTEMA", row.get("TIPO_SISTEMA", ""))
     svg = replace_text_id_with_path(svg, "TXT_NUMERO", row.get("NUMERO", ""))
     svg = select_month_art(svg, month_from_fecha(row.get("FECHA", "")))
+    svg = replace_year_placeholders(svg, year_from_fecha(row.get("FECHA", "")))
 
     num_qr = row.get("NUM_QR") or gen_qr_number(30)
     url_qr = (base_qr_url or BASE_QR_URL) + num_qr
