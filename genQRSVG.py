@@ -16,7 +16,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -41,13 +41,14 @@ BASE_QR_URL = os.getenv(
     "https://www.anticaidas.cl/consultaRegistroQR.php?LlaveQR=",
 )
 
-# Medidas en milimetros. El template mide CARD_W x CARD_H: la tarjeta de corte
-# (230 x 40 mm) mas 2 mm de margen por lado, para que las lineas de corte de
-# tarjetas vecinas no se toquen en la hoja.
-CARD_W_MM, CARD_H_MM = 234.0, 44.0
-COLS, ROWS = 1, 9  # 9 x 44 = 396 mm: lo que cabe en la mesa de 400 mm
-CARDS_PER_SHEET = COLS * ROWS
-SHEET_W_MM, SHEET_H_MM = CARD_W_MM * COLS, CARD_H_MM * ROWS
+# Medidas en milimetros. Cada template mide lo que dice su viewBox: la tarjeta
+# de corte mas 2 mm de margen por lado, para que las lineas de corte de
+# tarjetas vecinas no se toquen en la hoja (234 x 44 la tarjeta de 230 x 40,
+# 84 x 144 las de punto de anclaje de 80 x 140).
+# La hoja lleva las tarjetas que caben en SHEET_MAX_W x SHEET_MAX_H:
+# 1 x 9 de 234 x 44 (396 mm de alto, en la mesa de 400), 2 x 2 de 84 x 144.
+CARD_W_MM, CARD_H_MM = 234.0, 44.0  # solo si el template no trae viewBox
+SHEET_MAX_W_MM, SHEET_MAX_H_MM = 234.0, 400.0
 MAX_CARDS = 100  # registros por llamada; se reparten en varias hojas
 
 DEFAULT_SHEET_PREFIX = "tarjetas_anticaidas"
@@ -120,6 +121,41 @@ MONTH_PREFIXES = {
     "ENE": 1, "FEB": 2, "MAR": 3, "ABR": 4, "MAY": 5, "JUN": 6, "JUL": 7,
     "AGO": 8, "SEP": 9, "SET": 9, "OCT": 10, "NOV": 11, "DIC": 12,
 }
+
+
+class CardLayout(NamedTuple):
+    """Medida de la tarjeta (con margen) y cuantas entran por hoja."""
+
+    card_w: float
+    card_h: float
+    cols: int
+    rows: int
+
+    @property
+    def per_sheet(self) -> int:
+        return self.cols * self.rows
+
+    @property
+    def sheet_w(self) -> float:
+        return self.card_w * self.cols
+
+    @property
+    def sheet_h(self) -> float:
+        return self.card_h * self.rows
+
+
+def layout_from_template(template_svg: str) -> CardLayout:
+    """Medida de la tarjeta segun el viewBox del template y grilla de la hoja."""
+    card_w, card_h = CARD_W_MM, CARD_H_MM
+    match = re.search(r'<svg[^>]*\sviewBox="([^"]+)"', template_svg)
+    if match:
+        values = [float(v) for v in re.findall(r"-?[\d.]+", match.group(1))]
+        if len(values) == 4 and values[2] > 0 and values[3] > 0:
+            card_w, card_h = values[2], values[3]
+
+    cols = max(1, int((SHEET_MAX_W_MM + 1e-6) // card_w))
+    rows = max(1, int((SHEET_MAX_H_MM + 1e-6) // card_h))
+    return CardLayout(card_w, card_h, cols, rows)
 
 
 def gen_qr_number(n: int = 30) -> str:
@@ -575,18 +611,18 @@ def _svg_document(width_mm: float, height_mm: float, body: list[str]) -> str:
     ])
 
 
-def build_sheet_svg(card_contents: list[str]) -> str:
-    """Una hoja con hasta CARDS_PER_SHEET tarjetas ya renderizadas."""
+def build_sheet_svg(card_contents: list[str], layout: CardLayout) -> str:
+    """Una hoja con hasta layout.per_sheet tarjetas ya renderizadas."""
     body: list[str] = []
-    for i, content in enumerate(card_contents[:CARDS_PER_SHEET]):
-        x = (i % COLS) * CARD_W_MM
-        y = (i // COLS) * CARD_H_MM
+    for i, content in enumerate(card_contents[: layout.per_sheet]):
+        x = (i % layout.cols) * layout.card_w
+        y = (i // layout.cols) * layout.card_h
         body.append(f'<g transform="translate({x},{y})">{content}</g>')
-    return _svg_document(SHEET_W_MM, SHEET_H_MM, body)
+    return _svg_document(layout.sheet_w, layout.sheet_h, body)
 
 
-def build_card_svg(card_content: str) -> str:
-    return _svg_document(CARD_W_MM, CARD_H_MM, [card_content])
+def build_card_svg(card_content: str, layout: CardLayout) -> str:
+    return _svg_document(layout.card_w, layout.card_h, [card_content])
 
 
 def _safe_filename_part(value: Any, fallback: str = "SIN_DATO") -> str:
@@ -612,9 +648,10 @@ def _render_rows(
     rows: list[dict[str, Any]],
     template_svg: str,
     base_qr_url: str | None,
-) -> tuple[list[dict[str, str]], int, list[str], list[dict[str, str]]]:
+) -> tuple[list[dict[str, str]], int, list[str], list[dict[str, str]], CardLayout]:
     """
-    Devuelve (filas usadas, filas ignoradas, contenido de cada tarjeta, qr_numbers).
+    Devuelve (filas usadas, filas ignoradas, contenido de cada tarjeta,
+    qr_numbers, medidas de tarjeta y hoja).
     Cada tarjeta se renderiza una sola vez; la hoja y el SVG individual
     reutilizan ese mismo contenido.
     """
@@ -626,6 +663,7 @@ def _render_rows(
     # Punto clave: QR asignado una sola vez antes de generar cualquier SVG.
     assign_qr_numbers_once(used_rows)
 
+    layout = layout_from_template(template_svg)
     inner_template = extract_inner_from_template(template_svg)
 
     contents: list[str] = []
@@ -636,24 +674,26 @@ def _render_rows(
         contents.append(content)
         qr_numbers.append(qr_entry)
 
-    return used_rows, ignored_rows, contents, qr_numbers
+    return used_rows, ignored_rows, contents, qr_numbers, layout
 
 
-def _build_sheet_files(contents: list[str], sheet_prefix: str) -> list[dict[str, Any]]:
+def _build_sheet_files(
+    contents: list[str], sheet_prefix: str, layout: CardLayout
+) -> list[dict[str, Any]]:
     sheets: list[dict[str, Any]] = []
-    for start in range(0, len(contents), CARDS_PER_SHEET):
-        chunk = contents[start : start + CARDS_PER_SHEET]
+    for start in range(0, len(contents), layout.per_sheet):
+        chunk = contents[start : start + layout.per_sheet]
         number = len(sheets) + 1
         sheets.append({
             "type": "sheet",
             "index": number,
             "filename": f"{sheet_prefix}_hoja_{number:02d}.svg",
-            "width_mm": SHEET_W_MM,
-            "height_mm": SHEET_H_MM,
+            "width_mm": layout.sheet_w,
+            "height_mm": layout.sheet_h,
             "cards": len(chunk),
             "first_card": start + 1,
             "last_card": start + len(chunk),
-            "svg": build_sheet_svg(chunk),
+            "svg": build_sheet_svg(chunk, layout),
         })
     return sheets
 
@@ -665,16 +705,19 @@ def generate_svg_bundle_from_rows(
     sheet_prefix: str | None = None,
 ) -> dict[str, Any]:
     """
-    Genera:
-    - 1 hoja SVG de 234x396 mm por cada 9 registros (hasta MAX_CARDS registros).
-    - 1 SVG individual de 234x44 mm por cada registro.
+    Genera (hasta MAX_CARDS registros):
+    - hojas SVG con las tarjetas que caben segun la medida del template
+      (234x396 mm con 9 tarjetas de 234x44; 168x288 mm con 4 de 84x144).
+    - 1 SVG individual por cada registro, de la medida del template.
     Los NUM_QR se asignan una sola vez y se reutilizan en ambos formatos.
     """
-    used_rows, ignored_rows, contents, qr_numbers = _render_rows(
+    used_rows, ignored_rows, contents, qr_numbers, layout = _render_rows(
         rows, template_svg, base_qr_url
     )
 
-    sheets = _build_sheet_files(contents, sheet_prefix or DEFAULT_SHEET_PREFIX)
+    sheets = _build_sheet_files(
+        contents, sheet_prefix or DEFAULT_SHEET_PREFIX, layout
+    )
 
     cards: list[dict[str, Any]] = []
     for i, (row, content, qr_entry) in enumerate(
@@ -686,10 +729,10 @@ def generate_svg_bundle_from_rows(
         cards.append({
             "type": "card",
             "index": i,
-            "sheet": (i - 1) // CARDS_PER_SHEET + 1,
+            "sheet": (i - 1) // layout.per_sheet + 1,
             "filename": f"tarjeta_{i:03d}_{codpry}_{num_qr}.svg",
-            "width_mm": CARD_W_MM,
-            "height_mm": CARD_H_MM,
+            "width_mm": layout.card_w,
+            "height_mm": layout.card_h,
 
             # Identificadores recibidos desde AppSheet / Power Automate
             "ID_GEN_QR": row.get("ID_GEN_QR", ""),
@@ -706,7 +749,7 @@ def generate_svg_bundle_from_rows(
             "NUM_QR": qr_entry["NUM_QR"],
             "URL_QR": qr_entry["URL_QR"],
 
-            "svg": build_card_svg(content),
+            "svg": build_card_svg(content, layout),
         })
 
     files = sheets + cards
@@ -721,7 +764,7 @@ def generate_svg_bundle_from_rows(
         "used_rows": len(used_rows),
         "ignored_rows": ignored_rows,
         "max_cards": MAX_CARDS,
-        "cards_per_sheet": CARDS_PER_SHEET,
+        "cards_per_sheet": layout.per_sheet,
         "sheet_count": len(sheets),
         "file_count": len(files),
     }
@@ -733,12 +776,12 @@ def generate_svg_from_rows(
     base_qr_url: str | None = None,
 ) -> dict[str, Any]:
     """Variante solo hojas: `sheets` trae todas y `svg` la primera."""
-    used_rows, ignored_rows, contents, qr_numbers = _render_rows(
+    used_rows, ignored_rows, contents, qr_numbers, layout = _render_rows(
         rows, template_svg, base_qr_url
     )
     sheets = [
-        build_sheet_svg(contents[start : start + CARDS_PER_SHEET])
-        for start in range(0, len(contents), CARDS_PER_SHEET)
+        build_sheet_svg(contents[start : start + layout.per_sheet], layout)
+        for start in range(0, len(contents), layout.per_sheet)
     ]
 
     return {
@@ -753,7 +796,8 @@ def generate_svg_from_rows(
 
 __all__ = [
     "MAX_CARDS",
-    "CARDS_PER_SHEET",
+    "CardLayout",
+    "layout_from_template",
     "REQUIRED_COLUMNS",
     "generate_svg_from_rows",
     "generate_svg_bundle_from_rows",

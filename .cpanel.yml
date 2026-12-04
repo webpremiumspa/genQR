@@ -9,6 +9,10 @@ deployment:
     - /bin/cp -f requirements.txt $DEPLOYPATH
     - /bin/cp -f template-anticaidas.svg $DEPLOYPATH
     - /bin/cp -f template-siesa.svg $DEPLOYPATH
+    - /bin/cp -f template-anticaidas-puntoanclaje-redondo.svg $DEPLOYPATH
+    - /bin/cp -f template-anticaidas-puntoanclaje-cuadrado.svg $DEPLOYPATH
+    - /bin/cp -f template-siesa-puntoanclaje-redondo.svg $DEPLOYPATH
+    - /bin/cp -f template-siesa-puntoanclaje-cuadrado.svg $DEPLOYPATH
     - /bin/cp -Rf fonts $DEPLOYPATH
     - test -f $DEPLOYPATH/.htaccess || /bin/cp -f .htaccess $DEPLOYPATH
     - /bin/mkdir -p $DEPLOYPATH/tmp
