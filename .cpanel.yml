@@ -13,6 +13,12 @@ deployment:
     - /bin/cp -f template-anticaidas-puntoanclaje-cuadrado.svg $DEPLOYPATH
     - /bin/cp -f template-siesa-puntoanclaje-redondo.svg $DEPLOYPATH
     - /bin/cp -f template-siesa-puntoanclaje-cuadrado.svg $DEPLOYPATH
+    - /bin/cp -f template-anticaidas-escala.svg $DEPLOYPATH
+    - /bin/cp -f template-anticaidas-poste.svg $DEPLOYPATH
+    - /bin/cp -f template-anticaidas-retractil.svg $DEPLOYPATH
+    - /bin/cp -f template-siesa-escala.svg $DEPLOYPATH
+    - /bin/cp -f template-siesa-poste.svg $DEPLOYPATH
+    - /bin/cp -f template-siesa-retractil.svg $DEPLOYPATH
     - /bin/cp -Rf fonts $DEPLOYPATH
     - test -f $DEPLOYPATH/.htaccess || /bin/cp -f .htaccess $DEPLOYPATH
     - /bin/mkdir -p $DEPLOYPATH/tmp

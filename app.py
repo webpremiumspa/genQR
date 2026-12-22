@@ -6,7 +6,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from flask import Flask, request, jsonify
-from genQRSVG import generate_svg_bundle_from_rows
+from genQRSVG import CardPart, generate_svg_bundle_from_rows
 
 BASE_DIR = Path(__file__).resolve().parent
 API_KEY = os.getenv("SVG_API_KEY", "")
@@ -28,12 +28,26 @@ TEMPLATES = {
     },
 }
 
-# formato -> sufijo del archivo: template-<empresa><sufijo>.svg
+# formato -> tarjetas que genera cada registro. Cada tarjeta es
+# (parte, sufijo del archivo, columna con su numero de QR, valores fijos);
+# el archivo es template-<empresa><sufijo>.svg. Casi todos los formatos
+# generan una sola tarjeta por registro.
 DEFAULT_FORMAT = "estandar"
 FORMATS = {
-    "estandar": "",                        # tarjeta 230 x 40 mm
-    "redondo": "-puntoanclaje-redondo",    # 80 x 140 mm, perforacion redonda
-    "cuadrado": "-puntoanclaje-cuadrado",  # 80 x 140 mm, perforacion rectangular
+    # tarjeta 230 x 40 mm
+    "estandar": [("", "", "NUM_QR", None)],
+    # 80 x 140 mm, perforacion redonda / rectangular
+    "redondo": [("", "-puntoanclaje-redondo", "NUM_QR", None)],
+    "cuadrado": [("", "-puntoanclaje-cuadrado", "NUM_QR", None)],
+    # 230 x 40 mm, "Cantidad de usuarios: 1 por tramo"
+    "escala": [("", "-escala", "NUM_QR", None)],
+    # Un poste siempre lleva retractil: cada registro genera la tarjeta del
+    # poste (230 x 40 mm) y la del retractil (180 x 40 mm, sin "Proximas
+    # mantenciones"), cada una con su QR.
+    "poste-retractil": [
+        ("poste", "-poste", "NUM_QR", None),
+        ("retractil", "-retractil", "NUM_QR_RETRACTIL", {"TIPO_SISTEMA": "RETRACTIL"}),
+    ],
 }
 
 application = Flask(__name__)
@@ -50,10 +64,10 @@ def _clean_key(value):
 
 def resolve_format_key(value):
     """
-    Acepta 'redondo', 'REDONDO' o 'puntoanclaje-redondo'.
+    Acepta 'redondo', 'REDONDO', 'puntoanclaje-redondo' o 'poste_retractil'.
     Devuelve la clave valida, o None si el formato no existe.
     """
-    key = _clean_key(value)
+    key = "-".join(_clean_key(value).replace("_", " ").split())
     if key.startswith("puntoanclaje-"):
         key = key[len("puntoanclaje-"):]
     return key if key in FORMATS else None
@@ -81,12 +95,20 @@ def resolve_template(template_value, format_value=None):
     return (brand if brand in TEMPLATES else None), fmt
 
 
-def template_file(key, fmt=DEFAULT_FORMAT):
-    return f"template-{key}{FORMATS[fmt]}.svg"
+def template_files(key, fmt=DEFAULT_FORMAT):
+    """Archivos del formato, uno por tarjeta de cada registro."""
+    return [f"template-{key}{suffix}.svg" for _, suffix, _, _ in FORMATS[fmt]]
 
 
-def template_path(key, fmt=DEFAULT_FORMAT):
-    return BASE_DIR / template_file(key, fmt)
+def format_info(key, fmt):
+    files = template_files(key, fmt)
+    info = {
+        "file": files[0],
+        "exists": all((BASE_DIR / name).exists() for name in files),
+    }
+    if len(files) > 1:
+        info["files"] = files
+    return info
 
 
 @application.route("/", methods=["GET", "POST"])
@@ -99,16 +121,9 @@ def index():
             "default_formato": DEFAULT_FORMAT,
             "templates": {
                 key: {
-                    "file": template_file(key),
-                    "exists": template_path(key).exists(),
+                    **format_info(key, DEFAULT_FORMAT),
                     "base_qr_url": cfg["base_qr_url"],
-                    "formatos": {
-                        fmt: {
-                            "file": template_file(key, fmt),
-                            "exists": template_path(key, fmt).exists(),
-                        }
-                        for fmt in FORMATS
-                    },
+                    "formatos": {fmt: format_info(key, fmt) for fmt in FORMATS},
                 }
                 for key, cfg in TEMPLATES.items()
             },
@@ -147,25 +162,30 @@ def index():
                 "error": "Formato no valido. Opciones: " + ", ".join(FORMATS),
             }), 400
 
-        svg_path = template_path(template_key, format_key)
-        if not svg_path.exists():
-            return jsonify({
-                "ok": False,
-                "error": f"No existe {svg_path.name} en el servidor"
-            }), 500
-
-        template_svg = svg_path.read_text(encoding="utf-8")
+        parts = []
+        for (name, _, num_qr_column, fixed), filename in zip(
+            FORMATS[format_key], template_files(template_key, format_key)
+        ):
+            svg_path = BASE_DIR / filename
+            if not svg_path.exists():
+                return jsonify({
+                    "ok": False,
+                    "error": f"No existe {filename} en el servidor"
+                }), 500
+            parts.append(CardPart(
+                svg_path.read_text(encoding="utf-8"), name, num_qr_column, fixed
+            ))
 
         # Las hojas salen como tarjetas_<template>_hoja_01.svg, _hoja_02.svg, ...
         # (tarjetas_<template>_<formato>_hoja_NN.svg si no es el formato estandar).
         # `filename` y `svg` de primer nivel corresponden a la hoja 1.
         sheet_prefix = f"tarjetas_{template_key}"
         if format_key != DEFAULT_FORMAT:
-            sheet_prefix += f"_{format_key}"
+            sheet_prefix += "_" + format_key.replace("-", "_")
 
         result = generate_svg_bundle_from_rows(
             rows,
-            template_svg,
+            parts,
             base_qr_url=TEMPLATES[template_key]["base_qr_url"],
             sheet_prefix=sheet_prefix,
         )
