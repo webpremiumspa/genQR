@@ -39,8 +39,8 @@ FORMATS = {
     # 80 x 140 mm, perforacion redonda / rectangular
     "redondo": [("", "-puntoanclaje-redondo", "NUM_QR", None)],
     "cuadrado": [("", "-puntoanclaje-cuadrado", "NUM_QR", None)],
-    # 230 x 40 mm, "Cantidad de usuarios: 1 por tramo"
-    "escala": [("", "-escala", "NUM_QR", None)],
+    # 230 x 40 mm, "Cantidad de usuarios: 1 por tramo"; tipo de sistema fijo
+    "escala": [("", "-escala", "NUM_QR", {"TIPO_SISTEMA": "ESCALA FIJA"})],
     # Un poste siempre lleva retractil: cada registro genera la tarjeta del
     # poste (230 x 40 mm) y la del retractil (180 x 40 mm, sin "Proximas
     # mantenciones"), cada una con su QR.
