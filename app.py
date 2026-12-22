@@ -39,8 +39,10 @@ FORMATS = {
     # 80 x 140 mm, perforacion redonda / rectangular
     "redondo": [("", "-puntoanclaje-redondo", "NUM_QR", None)],
     "cuadrado": [("", "-puntoanclaje-cuadrado", "NUM_QR", None)],
-    # 230 x 40 mm, "Cantidad de usuarios: 1 por tramo"; tipo de sistema fijo
+    # 230 x 40 mm, "Cantidad de usuarios: 1 por tramo"; los dos tipos de
+    # escala usan la misma tarjeta y solo cambia el tipo de sistema, fijo
     "escala": [("", "-escala", "NUM_QR", {"TIPO_SISTEMA": "ESCALA FIJA"})],
+    "escala-cross-over": [("", "-escala", "NUM_QR", {"TIPO_SISTEMA": "ESCALA CROSS OVER"})],
     # Un poste siempre lleva retractil: cada registro genera la tarjeta del
     # poste (230 x 40 mm) y la del retractil (180 x 40 mm, sin "Proximas
     # mantenciones"), cada una con su QR.
@@ -48,6 +50,12 @@ FORMATS = {
         ("poste", "-poste", "NUM_QR", None),
         ("retractil", "-retractil", "NUM_QR_RETRACTIL", {"TIPO_SISTEMA": "RETRACTIL"}),
     ],
+}
+
+# Otros nombres aceptados para un formato.
+FORMAT_ALIASES = {
+    "escala-fija": "escala",
+    "escala-crossover": "escala-cross-over",
 }
 
 application = Flask(__name__)
@@ -64,12 +72,14 @@ def _clean_key(value):
 
 def resolve_format_key(value):
     """
-    Acepta 'redondo', 'REDONDO', 'puntoanclaje-redondo' o 'poste_retractil'.
+    Acepta 'redondo', 'REDONDO', 'puntoanclaje-redondo', 'poste_retractil'
+    o 'ESCALA CROSS OVER', y los nombres de FORMAT_ALIASES.
     Devuelve la clave valida, o None si el formato no existe.
     """
     key = "-".join(_clean_key(value).replace("_", " ").split())
     if key.startswith("puntoanclaje-"):
         key = key[len("puntoanclaje-"):]
+    key = FORMAT_ALIASES.get(key, key)
     return key if key in FORMATS else None
 
 
